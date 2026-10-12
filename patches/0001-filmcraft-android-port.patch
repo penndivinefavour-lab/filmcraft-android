@@ -1,0 +1,177 @@
+diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
+index a6c3f44..c6fd616 100644
+--- a/crates/text/src/fonts.rs
++++ b/crates/text/src/fonts.rs
+@@ -88,7 +88,12 @@ impl DirectorySource {
+     pub fn system() -> Self {
+         let mut dirs: Vec<PathBuf> = Vec::new();
+         let home = std::env::var_os("HOME").map(PathBuf::from);
+-        if cfg!(target_os = "macos") {
++        if cfg!(target_os = "android") {
++            // Android has no `/usr/share/fonts` and no `$HOME`: the platform's own faces are in
++            // these. Without them the app knows only its bundled families and every document set
++            // in the device's own typeface falls back with nothing said.
++            dirs.extend(["/system/fonts", "/product/fonts", "/system_ext/fonts", "/vendor/fonts"].map(PathBuf::from));
++        } else if cfg!(target_os = "macos") {
+             dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from));
+             if let Some(h) = &home {
+                 dirs.push(h.join("Library/Fonts"));
+@@ -106,10 +111,28 @@ impl DirectorySource {
+                 dirs.push(h.join(".fonts"));
+             }
+         }
++        dirs.extend(extra_font_dirs().read().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+         Self { dirs }
+     }
+ }
+ 
++/// Extra folders [`DirectorySource::system`] also scans, on top of the platform's own.
++///
++/// A host that keeps a font folder of its own registers it here before the first scan — the scan
++/// is one-shot, so a directory added afterwards is never looked at. `None` (the whole graph, and
++/// every desktop frontend) asks for nothing.
++static EXTRA_FONT_DIRS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
++
++fn extra_font_dirs() -> &'static RwLock<Vec<PathBuf>> {
++    EXTRA_FONT_DIRS.get_or_init(|| RwLock::new(Vec::new()))
++}
++
++/// Folders the platform's font scan reads as well as its standard ones. Set once, before the
++/// first [`scan_system`]; later calls replace the list.
++pub fn set_extra_font_dirs(dirs: Vec<PathBuf>) {
++    *extra_font_dirs().write().unwrap_or_else(|e| e.into_inner()) = dirs;
++}
++
+ fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<PathBuf>) {
+     let Ok(rd) = std::fs::read_dir(dir) else { return };
+     for e in rd.flatten() {
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index b63880d..474d26b 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -27,7 +27,7 @@ filmcraft-export = { workspace = true }
+ filmcraft-gpu = { workspace = true }
+ filmcraft-scopes = { workspace = true }
+ egui = { workspace = true }
+-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
++eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
+ log = { workspace = true }
+@@ -45,6 +45,23 @@ rustix = { version = "1", default-features = false, features = ["std", "time"] }
+ [target.'cfg(windows)'.dependencies]
+ cpu-time = "1"
+ 
++# Android packages a NativeActivity (cargo-apk injects `android.app.NativeActivity`), and eframe
++# `compile_error!`s when `accesskit` meets `android-native-activity`. Cargo unions features across
++# the whole graph, so the feature is only reachable from a target table whose cfg does not match
++# Android — the shell crate (`apps/filmcraft-android`) enables `android-native-activity` for the
++# APK, and this table keeps accesskit on the desktop (where it is wanted) and off Android.
++[target.'cfg(not(target_os = "android"))'.dependencies]
++eframe = { workspace = true, features = ["accesskit"] }
++
++# The Android direction of this crate's own check (`cargo check -p filmcraft-ui-egui --target
++# aarch64-linux-android`) needs a backend feature for `android-activity`: with none, it compiles
++# with no `activity_impl` and fails inside the dependency with `cannot find type
++# PointerImpl in this scope` and `Either "game-activity" or "native-activity" must be enabled as
++# features` — a missing feature, not a code problem. Packaging is NativeActivity, so that is the
++# one; the shell crate (`apps/filmcraft-android`) asks for it too.
++[target.'cfg(target_os = "android")'.dependencies]
++eframe = { workspace = true, features = ["default_fonts", "wgpu", "android-native-activity"] }
++
+ [dev-dependencies]
+ pollster = "0.4"
+ filmcraft-codecs = { workspace = true }
+diff --git a/crates/ui-egui/src/panels/export_mode.rs b/crates/ui-egui/src/panels/export_mode.rs
+index 0716f7a..22c9629 100644
+--- a/crates/ui-egui/src/panels/export_mode.rs
++++ b/crates/ui-egui/src/panels/export_mode.rs
+@@ -1451,8 +1451,20 @@ pub fn quick_export(app: &mut FilmcraftApp, ctx: &egui::Context, anchor: egui::P
+         // a file name goes in the shown folder; a typed or pasted path replaces both
+         app.ui.export.quick_path = if v.contains(['/', '\\']) { v } else { std::path::Path::new(&folder).join(v.trim()).to_string_lossy().to_string() };
+     }
+-    if browse && let Some(p) = app.hooks.pick_save_as.as_mut().and_then(|f| f(format, &[ext], &app.ui.export.quick_path)) {
+-        app.ui.export.quick_path = p;
++    if browse {
++        // Browse… asks the host for a dialog rather than calling the synchronous `pick_save_as`
++        // directly. On a host whose dialogs answer between frames — Android, where the picker is
++        // drawn by the app itself (`FilmcraftApp::pick_ui` → `HostHooks::run_dialog`) — there is no
++        // synchronous picker to call, and the button would silently do nothing. With a host that
++        // has no `run_dialog` the synchronous picker still runs, through `run_now`.
++        app.pick_ui(
++            FileDialog::SaveAs { filter: format.to_string(), exts: vec![ext.to_string()], name: app.ui.export.quick_path.clone() },
++            |app, paths| {
++                if let Some(p) = paths.into_iter().next() {
++                    app.ui.export.quick_path = p;
++                }
++            },
++        );
+     }
+     if go {
+         let p = json!({"preset": app.ui.export.quick_preset, "path": app.ui.export.quick_path});
+diff --git a/crates/ui-egui/src/panels/settings.rs b/crates/ui-egui/src/panels/settings.rs
+index f1ae41d..8f1c9cb 100644
+--- a/crates/ui-egui/src/panels/settings.rs
++++ b/crates/ui-egui/src/panels/settings.rs
+@@ -629,25 +629,44 @@ fn label_presets(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft) {
+             if preset_button(app, ui, "revert", Icon::Reset, tl!("Revert to the preset's colors and names"), modified) {
+                 pick = selected.cloned();
+             }
+-            if preset_button(app, ui, "import", Icon::Import, tl!("Import a preset file…"), true)
+-                && let Some(path) = app.hooks.pick_open_file.as_mut().and_then(|f| f(tl!("Label Color Presets"), &["json"]))
+-            {
+-                d.label_presets = None;
+-                match app.session.import_label_preset(std::path::Path::new(&path)) {
+-                    Ok(p) => {
+-                        d.preset_message = tlf!("Imported “{name}”", name = p.name);
+-                        pick = Some(p);
++            if preset_button(app, ui, "import", Icon::Import, tl!("Import a preset file…"), true) {
++                // Through `pick_ui`, not the synchronous `pick_open_file`: a host whose dialogs
++                // answer between frames (Android: the picker is drawn by the app itself, see
++                // `FilmcraftApp::pick_ui`) has no synchronous picker, and the button would do
++                // nothing at all. `show` has put the draft back by the time this runs, so the
++                // continuation writes it there.
++                app.pick_ui(FileDialog::open_file(tl!("Label Color Presets"), &["json"]), |app, paths| {
++                    let Some(path) = paths.into_iter().next() else { return };
++                    let imported = app.session.import_label_preset(std::path::Path::new(&path));
++                    let Some(d) = app.ui.settings.as_mut() else { return };
++                    d.label_presets = None;
++                    match imported {
++                        Ok(p) => {
++                            d.preset_message = tlf!("Imported “{name}”", name = p.name);
++                            let mut labels: settings::LabelPrefs = serde_json::from_value(get(&d.values, "labels").clone()).unwrap_or_default();
++                            p.apply(&mut labels);
++                            if let Ok(v) = serde_json::to_value(&labels) {
++                                put(&mut d.values, "labels", v);
++                            }
++                        }
++                        Err(e) => d.preset_message = e,
+                     }
+-                    Err(e) => d.preset_message = e,
+-                }
++                });
+             }
+-            if preset_button(app, ui, "export", Icon::Export, tl!("Export the labels to a preset file…"), true)
+-                && let Some(path) = app.hooks.pick_save_as.as_mut().and_then(|f| f(tl!("Label Color Presets"), &["json"], &format!("{}.json", labels.preset)))
+-            {
+-                d.preset_message = match settings::LabelPreset::export(std::path::Path::new(&path), &labels) {
+-                    Ok(_) => tlf!("Exported to {path}", path),
+-                    Err(e) => e,
+-                };
++            if preset_button(app, ui, "export", Icon::Export, tl!("Export the labels to a preset file…"), true) {
++                let suggested = format!("{}.json", labels.preset);
++                // A copy: `labels` is the draft this frame still writes back below.
++                let labels = labels.clone();
++                app.pick_ui(FileDialog::save_as(tl!("Label Color Presets"), &["json"], &suggested), move |app, paths| {
++                    let Some(path) = paths.into_iter().next() else { return };
++                    let message = match settings::LabelPreset::export(std::path::Path::new(&path), &labels) {
++                        Ok(_) => tlf!("Exported to {path}", path),
++                        Err(e) => e,
++                    };
++                    if let Some(d) = app.ui.settings.as_mut() {
++                        d.preset_message = message;
++                    }
++                });
+             }
+             if preset_button(app, ui, "folder", Icon::Folder, tl!("Show the presets folder"), folder.is_some())
+                 && let Some(dir) = &folder
