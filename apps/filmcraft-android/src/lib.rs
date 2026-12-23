@@ -105,6 +105,7 @@ use filmcraft_engine::media_browser::{self, DirEntry, Volume, VolumeKind};
 use filmcraft_engine::{Services, Session};
 use filmcraft_ui_egui::FilmcraftApp;
 
+mod control_server;
 mod file_picker;
 mod modifiers;
 mod prefs_watch;
@@ -359,6 +360,12 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
             // The macOS switch that leaves room for the traffic lights inside the app's own header;
             // on Android nothing draws them, so it stays off, as on Windows and Linux.
             app.integrated_titlebar = false;
+            let (control_rx, control_ok) =
+                control_server::start(control_server::DEFAULT_PORT, cc.egui_ctx.clone());
+            app = app.with_control(control_rx);
+            if control_ok {
+                log::info!("AI Control Server ready on 127.0.0.1:{}", control_server::DEFAULT_PORT);
+            }
             if let Some(rs) = cc.wgpu_render_state.clone() {
                 let info = rs.adapter.get_info();
                 log::info!("wgpu adapter: {info:?}");
